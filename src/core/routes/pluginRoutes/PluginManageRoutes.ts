@@ -8,6 +8,7 @@ import OSCService from '../../service/OSCService';
 import PluginRepoService, { PluginRepoMode } from '../../service/PluginRepoService';
 import PluginService from '../../service/PluginService';
 import PluginStoreService from '../../service/PluginStoreService';
+import RegistryService from '../../service/RegistryService';
 import ShareService from '../../service/ShareService';
 
 /**
@@ -21,6 +22,69 @@ function isPluginStoreFile(filename: string): boolean {
     normalized.startsWith(`${PluginStoreService.dbDirname}/`) ||
     normalized.includes(PluginStoreService.dbFilename)
   );
+}
+
+/**
+ * The plugin name a zip declares for itself: the name in its package.json (or the manifest a
+ * built release carries), looked for at the root and under plugin/ or command/.
+ */
+function readZipPluginName(zipPath: string): string | null {
+  try {
+    const zip = new AdmZip(zipPath);
+    const files = new Map<string, AdmZip.IZipEntry>();
+    for (const entry of zip.getEntries()) {
+      files.set(entry.entryName.replace(/\\/g, '/').replace(/^\.\//, ''), entry);
+    }
+    for (const prefix of ['plugin/', 'command/', '']) {
+      for (const meta of ['build/manifest.json', 'package.json']) {
+        const entry = files.get(prefix + meta);
+        if (!entry) {
+          continue;
+        }
+        try {
+          const name = JSON.parse(entry.getData().toString('utf8')).name;
+          if (name) {
+            return String(name);
+          }
+        } catch (e) {
+          // Try the next metadata file.
+        }
+      }
+    }
+  } catch (e) {
+    // Not a readable zip - the install proceeds and reports that itself.
+  }
+  return null;
+}
+
+/**
+ * If an uploaded zip is a plugin the registry knows, and a copy of it is already installed
+ * under its current or a legacy name, returns that installed folder's name so the upload
+ * updates it in place instead of landing beside it under whatever the file was called.
+ * Null when there is no such match, which leaves the filename behaviour untouched.
+ */
+async function matchInstalledByRegistry(candidates: string[]): Promise<string | null> {
+  try {
+    const catalogue = await RegistryService.getCatalogue(false);
+    const active = PluginService.getActivePlugins();
+    const wanted = candidates.filter(Boolean).map((c) => c.toLowerCase());
+    for (const entry of catalogue.entries) {
+      if (entry.kind !== 'plugin') {
+        continue;
+      }
+      const names = [entry.id.split('/').pop() as string, ...(entry.legacyNames ?? [])];
+      if (!names.some((n) => wanted.includes(n.toLowerCase()))) {
+        continue;
+      }
+      const installed = names.find((n) => active[n] !== undefined);
+      if (installed) {
+        return installed;
+      }
+    }
+  } catch (e) {
+    // The registry being unreachable must not stop an upload.
+  }
+  return null;
 }
 
 export function registerManageRoutes(router: express.Router) {
@@ -111,6 +175,15 @@ export function registerManageRoutes(router: express.Router) {
       } else {
         let pluginZip = req.file as Express.Multer.File;
         let pluginDirName = pluginZip.originalname.replace('.zip', '');
+        // Package name first - a filename is arbitrary, what the zip says it is isn't.
+        const matched = await matchInstalledByRegistry([
+          readZipPluginName(pluginZip.path) ?? '',
+          pluginDirName,
+        ]);
+        if (matched && matched !== pluginDirName) {
+          webLog(`Uploaded ${pluginZip.originalname} matches installed plugin ${matched}`);
+          pluginDirName = matched;
+        }
 
         let tempDir = path.join(userDir, 'tmp', pluginDirName);
         if (fs.existsSync(tempDir)) {
@@ -207,6 +280,23 @@ export function registerManageRoutes(router: express.Router) {
     } catch (e: any) {
       webLog(`Failed to switch ${pluginName} to ${mode}:`, e.message ?? e);
       res.status(400).send({ status: 'error', message: e.message ?? 'Mode switch failed' });
+    }
+  });
+
+  // Links a hand-installed plugin to its GitHub repo so it gets update checks. Changes nothing
+  // on disk; see PluginRepoService.linkExisting.
+  router.post('/link_plugin_repo', async (req: Request, res: Response) => {
+    const pluginName = req.body.pluginName as string;
+    try {
+      const update = await PluginRepoService.linkExisting(
+        pluginName,
+        req.body.url as string,
+        (req.body.token as string | null | undefined) ?? null,
+      );
+      res.send({ status: 'ok', update });
+    } catch (e: any) {
+      webLog(`Failed to link ${pluginName} to a repo:`, e.message ?? e);
+      res.status(400).send({ status: 'error', message: e.message ?? 'Failed to link repo' });
     }
   });
 

@@ -2,8 +2,14 @@
 
 All notable changes to this project are documented in this file. This changelog is maintained per release and follows the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
-## [Unreleased]
+## [0.6.13] - 2026-11-30
 ### Added
+- Plugin and module store, opened from the Plugins and Modules tabs: browse and search the catalog, see details, install, update and remove. The catalog comes from [Spooder-Registry](https://github.com/GreySole/Spooder-Registry), and a Refresh button re-reads it immediately.
+  - Extra registries can be added alongside the official one. Private registries work with a GitHub token (plugins only); the token is only sent to GitHub and never returned to the WebUI.
+  - Plugin ids are namespaced as `owner/name` so two authors can ship a plugin of the same name. Plugins still install into a folder named `name`, and the store will not install over a same-named plugin tracked to a different repo.
+  - `pinned` entries install and update to exactly the release the registry names, verified against its `sha256`. `latest` entries follow the repo's newest release.
+  - Plugins installed by hand are linked to their registry entry by name, so they receive update checks. Entries can list `legacyNames` to match older folder names, and uploading a zip of an already-installed plugin updates it in place.
+- The Modules tab lists installed modules with their widget links.
 - `@spooder/plugin-sdk` workspace package, exporting `PluginBase` and shared plugin types, so both legacy plugins (importing types from the core app's `Types.ts`) and modern plugins (importing from `@spooder/plugin-sdk` directly) work from a single source of truth.
 - Overlay container backend: `OverlayContainerRoutes.ts` (`/overlay_container/config`, `/overlay_container/save`) plus `ConfigService` support for saving/loading the overlay layout config.
 - Overlay container frontend (`webui/overlay/`), served via new `/shared` and `/overlays` static routes.

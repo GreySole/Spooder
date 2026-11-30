@@ -12,6 +12,7 @@ import { compareVersions } from '../util/VersionUtil';
 import ConfigService from './ConfigService';
 import OSCService from './OSCService';
 import PluginService from './PluginService';
+import RegistryService from './RegistryService';
 
 // Plugins are distributed from Git repos laid out like an /export_plugin zip: a `plugin/`
 // (or legacy `command/`) folder for the plugin itself, plus optional `overlay/`, `utility/`,
@@ -49,6 +50,13 @@ export interface PluginRepoUpdate {
   checkedAt: string;
 }
 
+// A registry's 'pinned' choice: the one release a reviewer approved, and the hash of its zip.
+export interface PluginReleasePin {
+  version: string;
+  asset: string | null;
+  sha256: string;
+}
+
 export interface PluginRepoRecord {
   pluginName: string;
   url: string;
@@ -60,6 +68,9 @@ export interface PluginRepoRecord {
   lastChecked: string | null;
   update: PluginRepoUpdate | null;
   token: string | null;
+  // The pin this was last installed under, kept so it still holds if the registry cannot be
+  // read later. Absent or null for anything not installed from a pinned entry.
+  pin?: PluginReleasePin | null;
 }
 
 // What PluginRepoRecord looks like once it's left this service - never the token itself,
@@ -408,6 +419,50 @@ export default class PluginRepoService {
     PluginRepoService.saveRegistry();
   }
 
+  // Ties a plugin that was installed by hand (zip upload, copied folder) to its repo, so it is
+  // tracked like any repo install from here on. Nothing is downloaded or changed on disk: the
+  // record just remembers the repo and the version already installed, and the next update
+  // check compares that against the repo's latest release. Always release mode - a source
+  // checkout needs a clone this plugin does not have; switch modes afterwards if wanted.
+  static async linkExisting(
+    pluginName: string,
+    url: string,
+    token?: string | null,
+  ): Promise<PluginRepoUpdate> {
+    const pluginDir = path.join(userDir, 'plugins', pluginName);
+    if (!fs.existsSync(pluginDir)) {
+      throw new Error(`${pluginName} is not installed.`);
+    }
+    const repoUrl = normalizeRepoUrl(url);
+    if (!parseGitHubRepo(repoUrl)) {
+      throw new Error('Linking needs a github.com repository URL.');
+    }
+
+    let version: string | null = null;
+    for (const metaFile of [path.join('build', 'manifest.json'), 'package.json']) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(pluginDir, metaFile), 'utf8'));
+        if (meta.version) {
+          version = String(meta.version);
+          break;
+        }
+      } catch (e) {
+        // Try the next metadata file.
+      }
+    }
+
+    PluginRepoService.recordInstall({
+      pluginName,
+      url: repoUrl,
+      mode: 'release',
+      branch: null,
+      version,
+      commit: null,
+      token: token?.trim() || null,
+    });
+    return PluginRepoService.checkForUpdate(pluginName);
+  }
+
   static async isGitAvailable(): Promise<boolean> {
     if (PluginRepoService.gitAvailable !== null) {
       return PluginRepoService.gitAvailable;
@@ -445,9 +500,12 @@ export default class PluginRepoService {
     // Set when a registry pinned this release and recorded the hash a reviewer checked. A
     // plugin runs in-process with the user's tokens, so this is the one point where that
     // record can still stop a swapped artifact.
-    sha256?: string | null;
+    pin?: PluginReleasePin | null;
     // Fine-grained GitHub PAT for a private repo. Optional - public repos need nothing.
     token?: string | null;
+    // Install into this folder name instead of the one the package declares. Used when the
+    // registry matched an already-installed plugin by a legacy name.
+    asName?: string | null;
   }): Promise<InstallResult> {
     return withLoading(async () => {
       const url = normalizeRepoUrl(options.url);
@@ -457,11 +515,11 @@ export default class PluginRepoService {
 
       const result =
         mode === 'source'
-          ? await PluginRepoService.installFromSource(url, branch, undefined, token)
+          ? await PluginRepoService.installFromSource(url, branch, options.asName ?? undefined, token)
           : await PluginRepoService.installFromRelease(
               url,
-              undefined,
-              options.sha256 ?? null,
+              options.asName ?? undefined,
+              options.pin ?? null,
               token,
             );
 
@@ -473,6 +531,7 @@ export default class PluginRepoService {
         version: result.version,
         commit: result.commit,
         token,
+        pin: mode === 'release' ? (options.pin ?? null) : null,
       });
 
       return result;
@@ -492,6 +551,7 @@ export default class PluginRepoService {
         throw new Error(`${pluginName} was not installed from a repo, so it has no mode to set.`);
       }
 
+      const pin = await PluginRepoService.pinFor(record);
       const result =
         mode === 'source'
           ? await PluginRepoService.installFromSource(
@@ -503,13 +563,14 @@ export default class PluginRepoService {
           : await PluginRepoService.installFromRelease(
               record.url,
               pluginName,
-              null,
+              pin,
               record.token,
             );
 
       PluginRepoService.recordInstall({
         pluginName: result.pluginName,
         url: record.url,
+        pin,
         // A release install keeps the last known branch so switching back to source mode
         // returns to the branch the user was on rather than the repo default.
         branch: result.branch ?? record.branch,
@@ -532,6 +593,7 @@ export default class PluginRepoService {
     version: string | null;
     commit: string | null;
     token: string | null;
+    pin?: PluginReleasePin | null;
   }) {
     const registry = PluginRepoService.loadRegistry();
     registry[fields.pluginName] = {
@@ -541,6 +603,37 @@ export default class PluginRepoService {
       update: null,
     };
     PluginRepoService.saveRegistry();
+  }
+
+  // What the registry currently says about this plugin's repo: a pin to hold to, or null to
+  // follow the latest release. The registry's answer wins over the recorded one, which is how a
+  // bumped pin reaches the user and how an entry switched to 'latest' lets go. The recorded pin
+  // is only for when no registry lists the repo (or none can be read), so that going offline
+  // never quietly turns a pinned plugin into an unchecked one.
+  private static async pinFor(record: PluginRepoRecord): Promise<PluginReleasePin | null> {
+    const gh = parseGitHubRepo(record.url);
+    if (!gh) {
+      return record.pin ?? null;
+    }
+    const repo = `${gh.owner}/${gh.repo}`.toLowerCase();
+    try {
+      const catalogue = await RegistryService.getCatalogue(false);
+      const entry = catalogue.entries.find(
+        (e) => e.kind === 'plugin' && e.plugin?.repo.toLowerCase() === repo,
+      );
+      if (entry?.plugin) {
+        if (entry.track !== 'pinned') {
+          return null;
+        }
+        const { version, asset, sha256 } = entry.plugin;
+        if (version && sha256) {
+          return { version, asset: asset ?? null, sha256 };
+        }
+      }
+    } catch (e) {
+      // Fall through to the recorded pin.
+    }
+    return record.pin ?? null;
   }
 
   private static async installFromSource(
@@ -569,7 +662,9 @@ export default class PluginRepoService {
       args.push('--', url, scratch);
       await runGit(args);
 
-      const pluginName = readPluginName(scratch) ?? knownPluginName;
+      // A name the caller already knows wins: an update or a legacy-name match must land in the
+      // folder that is already there, with its settings, not in whatever the package calls itself.
+      const pluginName = knownPluginName ?? readPluginName(scratch);
       if (!pluginName) {
         throw new Error(
           "This repository has no plugin/ (or command/) folder with a package.json, so it isn't a Spooder plugin repo.",
@@ -601,7 +696,7 @@ export default class PluginRepoService {
   private static async installFromRelease(
     url: string,
     knownPluginName?: string,
-    expectedSha256?: string | null,
+    pin?: PluginReleasePin | null,
     token?: string | null,
   ): Promise<InstallResult> {
     const gh = parseGitHubRepo(url);
@@ -612,7 +707,9 @@ export default class PluginRepoService {
     }
 
     const label = knownPluginName ?? url;
-    const release = await PluginRepoService.getLatestRelease(gh, token);
+    const release = pin
+      ? await PluginRepoService.getPinnedRelease(gh, pin, token)
+      : await PluginRepoService.getLatestRelease(gh, token);
     if (!release) {
       throw new Error(
         `No published release found for ${gh.owner}/${gh.repo}. Publish a release with the plugin zip attached, or install from source instead.` +
@@ -631,7 +728,7 @@ export default class PluginRepoService {
       // asset endpoint takes the same Bearer token the releases lookup used instead.
       const downloadUrl = token && release.assetApiUrl ? release.assetApiUrl : release.assetUrl;
       const authHeaders = token ? { Authorization: `Bearer ${token}` } : null;
-      await downloadToFile(downloadUrl, zipPath, expectedSha256 ?? null, authHeaders);
+      await downloadToFile(downloadUrl, zipPath, pin?.sha256 ?? null, authHeaders);
 
       progress(label, 'Extracting...');
       new AdmZip(zipPath).extractAllTo(scratch, true);
@@ -643,7 +740,7 @@ export default class PluginRepoService {
         );
       }
 
-      const pluginName = readPluginName(checkoutRoot) ?? knownPluginName;
+      const pluginName = knownPluginName ?? readPluginName(checkoutRoot);
       if (!pluginName) {
         throw new Error(`${release.assetName} has no readable plugin package.json or manifest.`);
       }
@@ -661,6 +758,54 @@ export default class PluginRepoService {
       fs.removeSync(scratch);
       fs.removeSync(zipPath);
     }
+  }
+
+  // The release tagged v<version>, and in it the exact asset the registry hashed. No falling
+  // back to a source archive or another zip: those are not the bytes that were approved.
+  private static async getPinnedRelease(
+    gh: { owner: string; repo: string },
+    pin: PluginReleasePin,
+    token?: string | null,
+  ): Promise<ReleaseInfo> {
+    const headers: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'Spooder',
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const tag = `v${pin.version.replace(/^v/i, '')}`;
+    let data: any;
+    try {
+      const response = await Axios({
+        url: `https://api.github.com/repos/${gh.owner}/${gh.repo}/releases/tags/${tag}`,
+        method: 'GET',
+        headers,
+      });
+      data = response.data;
+    } catch (e: any) {
+      throw new Error(
+        e.response?.status === 404
+          ? `${gh.owner}/${gh.repo} has no release tagged ${tag}, which the registry pins.`
+          : `Failed to reach GitHub for ${gh.owner}/${gh.repo}: ${e.message}`,
+      );
+    }
+
+    const assets: any[] = data?.assets ?? [];
+    const asset = assets.find((a) =>
+      pin.asset ? a?.name === pin.asset : a?.name?.toLowerCase().endsWith('.zip'),
+    );
+    if (!asset?.browser_download_url) {
+      throw new Error(
+        `${gh.owner}/${gh.repo}'s ${tag} release no longer has '${pin.asset ?? 'a zip asset'}'.`,
+      );
+    }
+    return {
+      version: pin.version.replace(/^v/i, ''),
+      assetUrl: asset.browser_download_url,
+      assetApiUrl: asset.url ?? null,
+      assetName: asset.name,
+    };
   }
 
   // GitHub's "latest release" only considers non-draft, non-prerelease releases. A plugin
@@ -783,7 +928,11 @@ export default class PluginRepoService {
       };
     }
 
-    const release = await PluginRepoService.getLatestRelease(gh, record.token);
+    // Pinned: the only version on offer is the approved one, whatever the repo has published.
+    const pin = await PluginRepoService.pinFor(record);
+    const release = pin
+      ? { version: pin.version.replace(/^v/i, '') }
+      : await PluginRepoService.getLatestRelease(gh, record.token);
     if (!release) {
       return {
         available: false,
@@ -903,19 +1052,32 @@ export default class PluginRepoService {
         throw new Error(`${pluginName} was not installed from a repo.`);
       }
 
+      const pin = await PluginRepoService.pinFor(record);
+      if (
+        record.mode !== 'source' &&
+        pin &&
+        record.version &&
+        compareVersions(pin.version, record.version) < 0
+      ) {
+        throw new Error(
+          `${pluginName} ${record.version} is newer than the registry's approved ${pin.version}.`,
+        );
+      }
+
       const result =
         record.mode === 'source'
           ? await PluginRepoService.updateSource(record)
           : await PluginRepoService.installFromRelease(
               record.url,
               pluginName,
-              null,
+              pin,
               record.token,
             );
 
       PluginRepoService.recordInstall({
         pluginName: result.pluginName,
         url: record.url,
+        pin,
         mode: record.mode,
         branch: result.branch ?? record.branch,
         version: result.version,

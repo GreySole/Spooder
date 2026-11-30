@@ -5,6 +5,7 @@ import PluginService from '../service/PluginService';
 import ModuleInstallService from '../service/ModuleInstallService';
 import ModuleUpdateService from '../service/ModuleUpdateService';
 import { selectCompatibleRelease } from '../util/ReleaseCompatUtil';
+import { compareVersions } from '../util/VersionUtil';
 import PluginRepoService from '../service/PluginRepoService';
 import RegistryService, { RegistryArtifact, SourcedEntry } from '../service/RegistryService';
 import WebUIUpdateService from '../service/WebUIUpdateService';
@@ -92,13 +93,102 @@ export default function RegistryRoutes() {
   const router = Router();
   const publicRouter = Router();
 
+  // A plugin's registry id is namespaced ('owner/name') so two authors can both ship a 'chatbox'.
+  // On disk there is no namespace - the folder, OSC addresses and overlay layers all use the bare
+  // name - so everything that touches an installed plugin goes through this.
+  function canonicalName(entry: SourcedEntry): string {
+    return entry.kind === 'plugin' ? (entry.id.split('/').pop() as string) : entry.id;
+  }
+
+  // The folder this plugin is actually installed under. Normally the canonical name, but an
+  // install from before ids were namespaced (or a zip named by hand) may carry an older name the
+  // entry lists in legacyNames - that plugin is this entry, kept in its own folder so its
+  // settings and overlay layers stay attached.
+  function localName(entry: SourcedEntry): string {
+    const canonical = canonicalName(entry);
+    if (entry.kind !== 'plugin') {
+      return canonical;
+    }
+    const active = PluginService.getActivePlugins();
+    if (active[canonical] !== undefined) {
+      return canonical;
+    }
+    return (entry.legacyNames ?? []).find((n) => active[n] !== undefined) ?? canonical;
+  }
+
+  // Which repo an installed plugin of this name is tracked to, if it is tracked at all.
+  function trackedRepo(name: string): string | null {
+    const match = PluginRepoService.getRepo(name)?.url.match(/github\.com[/:]([^/]+\/[^/.]+?)(?:\.git)?\/?$/i);
+    return match ? match[1].toLowerCase() : null;
+  }
+
+  // Set when the name this entry would install under is already held by a plugin that came from
+  // a different repo - installing would overwrite someone else's plugin of the same name.
+  function nameConflict(entry: SourcedEntry): string | null {
+    if (entry.kind !== 'plugin' || !entry.plugin) {
+      return null;
+    }
+    const owner = trackedRepo(localName(entry));
+    if (owner && owner !== entry.plugin.repo.toLowerCase()) {
+      return owner;
+    }
+    return null;
+  }
+
   function isInstalled(entry: SourcedEntry): boolean {
     if (entry.kind === 'plugin') {
-      return PluginService.getActivePlugins()[entry.id] !== undefined;
+      return PluginService.getActivePlugins()[localName(entry)] !== undefined && !nameConflict(entry);
     }
     // A module counts as installed once its backend half is loaded. Its UI arriving separately
     // is a state the tab shows, not a different kind of installation.
     return ModuleService.findModule(entry.id) !== undefined;
+  }
+
+  // Whether an installed plugin has something newer, in the same shape a module reports it so
+  // the store can treat them alike. A pinned entry offers the version the registry names (a
+  // reviewer approved that one, not whatever the repo has since published); a latest entry
+  // offers what the last update check found. Null for a plugin nothing is tracking yet.
+  function pluginUpdate(entry: SourcedEntry) {
+    const record = PluginRepoService.getRepo(localName(entry));
+    if (!record || nameConflict(entry)) {
+      return null;
+    }
+    let available: string | null = null;
+    if (entry.track === 'pinned' && entry.plugin?.version) {
+      if (!record.version || compareVersions(entry.plugin.version, record.version) > 0) {
+        available = entry.plugin.version;
+      }
+    } else if (record.update?.available) {
+      available = record.update.version;
+    }
+    return { installedVersion: record.version, available, blocked: null };
+  }
+
+  // A plugin put in place by hand (or by a version of Spooder with no store) has no repo on
+  // record, so nothing ever checks it for updates. The registry says which repo an installed
+  // plugin belongs to, so adopt it. Left alone when it runs from source: that is someone
+  // hacking on it, and an update would replace their code.
+  async function adoptRegistryPlugins(entries: SourcedEntry[]) {
+    for (const entry of entries) {
+      if (
+        entry.kind !== 'plugin' ||
+        !entry.plugin ||
+        !isInstalled(entry) ||
+        PluginRepoService.getRepo(localName(entry)) ||
+        PluginService.isPluginInDevMode(localName(entry))
+      ) {
+        continue;
+      }
+      try {
+        await PluginRepoService.linkExisting(
+          localName(entry),
+          `https://github.com/${entry.plugin.repo}`,
+          RegistryService.getSourceToken(entry.source.id),
+        );
+      } catch (e) {
+        // Not being able to track one plugin should not stop the catalogue from loading.
+      }
+    }
   }
 
   function describe(entry: SourcedEntry, spooderVersion: string) {
@@ -107,16 +197,24 @@ export default function RegistryRoutes() {
       ...entry,
       compatible: RegistryService.isCompatible(entry, spooderVersion),
       installed: isInstalled(entry),
+      // The folder name a plugin installs under (the id without its owner), which is what the
+      // plugin APIs take. Equal to the id for a module.
+      localName: localName(entry),
+      // 'owner/repo' of a different plugin already using this name, or null.
+      conflict: nameConflict(entry),
       // Only meaningful for modules, and only useful because a module can have its backend
       // without its tab - which otherwise looks like a broken install rather than a partial one.
       webuiInstalled: entry.kind === 'module' ? uiInstalled : undefined,
       webuiVersion: entry.kind === 'module' ? ModuleUIService.getLocalVersion(entry.id) : undefined,
       // Whether the installed backend has a newer release. Last known answer - the check itself
       // is a network call, so it runs on launch, on the schedule and on "Check for updates".
-      update: entry.kind === 'module' ? ModuleUpdateService.get(entry.id) : undefined,
+      update: entry.kind === 'module' ? ModuleUpdateService.get(entry.id) : pluginUpdate(entry),
       // A git checkout is updated with git, and the tab should not offer a button that fails.
       development:
-        entry.kind === 'module' ? ModuleInstallService.isDevelopmentCheckout(entry.id) : undefined,
+        entry.kind === 'module'
+          ? ModuleInstallService.isDevelopmentCheckout(entry.id)
+          : PluginService.isPluginInDevMode(localName(entry)) ||
+            PluginRepoService.getRepo(localName(entry))?.mode === 'source',
     };
   }
 
@@ -124,6 +222,8 @@ export default function RegistryRoutes() {
     const catalogue = await RegistryService.getCatalogue(force);
     if (checkUpdates) {
       await ModuleUpdateService.checkAll().catch(() => {});
+      await adoptRegistryPlugins(catalogue.entries);
+      await PluginRepoService.checkAllForUpdates().catch(() => {});
     }
     const spooderVersion = RegistryService.getSpooderVersion();
     res.send({
@@ -198,7 +298,19 @@ export default function RegistryRoutes() {
           return;
         }
 
+        // Set only for a registry added with a token. Plugins from it are fetched with that
+        // token, and it is kept on the plugin's record so later updates can authenticate too.
+        const sourceToken = RegistryService.getSourceToken(entry.source.id);
+
         if (entry.kind === 'module') {
+          if (sourceToken) {
+            // Module downloads (backend source, WebUI bundle, update checks) are all
+            // unauthenticated today. Failing here beats installing half a module.
+            res.status(400).send({
+              error: `${entry.name} comes from a private registry. Private registries only support plugins for now.`,
+            });
+            return;
+          }
           if (!entry.server) {
             res.status(400).send({ error: `${entry.name} has no backend to install.` });
             return;
@@ -247,11 +359,30 @@ export default function RegistryRoutes() {
           return;
         }
 
+        const taken = nameConflict(entry);
+        if (taken) {
+          res.status(400).send({
+            error: `A plugin named '${localName(entry)}' from ${taken} is already installed. Remove it first to install ${entry.id}.`,
+          });
+          return;
+        }
+
+        const { version, asset, sha256 } = entry.plugin;
+        if (entry.track === 'pinned' && !(version && sha256)) {
+          res.status(400).send({ error: `${entry.name} is pinned but names no version and hash.` });
+          return;
+        }
+
         const result = await PluginRepoService.installFromUrl({
           url: `https://github.com/${entry.plugin.repo}`,
           mode: 'release',
-          // Only a pinned entry has a reviewed hash; 'latest' is the trade that setting makes.
-          sha256: entry.track === 'pinned' ? (entry.plugin.sha256 ?? null) : null,
+          asName: localName(entry),
+          token: sourceToken,
+          // Only a pinned entry has a reviewed release; 'latest' is the trade that setting makes.
+          pin:
+            entry.track === 'pinned'
+              ? { version: version!, asset: asset ?? null, sha256: sha256! }
+              : null,
         });
         res.send({ status: 'ok', ...result });
       } catch (e: any) {
@@ -285,17 +416,31 @@ export default function RegistryRoutes() {
   });
 
   router.get('/sources', (req: Request, res: Response) => {
-    res.send(RegistryService.getSources());
+    res.send(RegistryService.getSourcesForClient());
   });
 
   // Adding a registry is trusting whoever curates it, so the errors here are written to be
   // read by the person pasting the URL rather than logged and swallowed.
   router.post('/sources', async (req: Request, res: Response) => {
     try {
-      const source = RegistryService.addSource(req.body?.url ?? '', req.body?.name);
+      const source = RegistryService.addSource(
+        req.body?.url ?? '',
+        req.body?.name,
+        req.body?.token ?? null,
+      );
       res.send({ status: 'ok', source });
     } catch (e: any) {
       res.status(400).send({ error: e.message ?? 'Could not add that registry.' });
+    }
+  });
+
+  // Rotates or clears a private registry's token. Null (or omitted) removes it.
+  router.post('/sources/token', (req: Request, res: Response) => {
+    try {
+      RegistryService.setSourceToken(String(req.body?.id ?? ''), req.body?.token ?? null);
+      res.send({ status: 'ok' });
+    } catch (e: any) {
+      res.status(400).send({ error: e.message ?? 'Could not change that registry.' });
     }
   });
 

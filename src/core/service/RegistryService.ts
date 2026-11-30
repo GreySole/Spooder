@@ -38,6 +38,9 @@ export interface RegistryEntry {
   icon?: string;
   homepage?: string;
   spooder: string;
+  // Plugins only: folder names this plugin used to be installed under. An installed plugin
+  // with one of these is treated as this entry and updated in place.
+  legacyNames?: string[];
   track: 'pinned' | 'latest';
   server?: RegistryArtifact;
   webui?: RegistryArtifact;
@@ -57,6 +60,20 @@ export interface RegistrySource {
   // The built-in Spooder registry. Can be turned off - someone running only an internal
   // registry has a real reason to - but not removed, so there is always a way back.
   official: boolean;
+  // Fine-grained GitHub PAT (read-only Contents+Metadata) for a registry kept in a private
+  // repo. It authenticates the index fetch, and is passed along when a plugin from this
+  // registry is installed, since those plugins usually live in private repos too. Never
+  // leaves this service - see toPublic().
+  token?: string | null;
+}
+
+// What a source looks like once it leaves this service: whether a token is on file, never the
+// token itself.
+export type PublicRegistrySource = Omit<RegistrySource, 'token'> & { hasToken: boolean };
+
+function toPublic(source: RegistrySource): PublicRegistrySource {
+  const { token, ...rest } = source;
+  return { ...rest, hasToken: !!token };
 }
 
 // An entry plus where it came from. Provenance is not decoration here: installing from a
@@ -73,7 +90,7 @@ export interface CatalogueResult {
   duplicates: { id: string; usedFrom: string; alsoIn: string[] }[];
 }
 
-export interface SourceStatus extends RegistrySource {
+export interface SourceStatus extends PublicRegistrySource {
   fetchedAt: string | null;
   entryCount: number;
   // Set when this source could not be reached and its entries came from cache, or when it
@@ -89,6 +106,24 @@ interface SourceCache {
 
 const sourcesPath = path.join(userDir, 'settings', 'registries.json');
 const cacheDir = path.join(userDir, 'settings', 'registry-cache');
+
+// Hosts a registry token may be sent to. A self-hosted index on some other domain gets no
+// credential: the token is a GitHub one, and that host has no business seeing it.
+const TOKEN_HOSTS = ['raw.githubusercontent.com', 'api.github.com'];
+
+function authHeadersFor(source: RegistrySource): Record<string, string> {
+  if (!source.token) {
+    return {};
+  }
+  try {
+    if (!TOKEN_HOSTS.includes(new URL(source.url).hostname)) {
+      return {};
+    }
+  } catch (e) {
+    return {};
+  }
+  return { Authorization: `token ${source.token}` };
+}
 
 const OFFICIAL: RegistrySource = {
   id: OFFICIAL_SOURCE_ID,
@@ -179,7 +214,33 @@ export default class RegistryService {
     return [official, ...stored.filter((s) => s.id !== OFFICIAL_SOURCE_ID)];
   }
 
-  static addSource(input: string, name?: string): RegistrySource {
+  static getSourcesForClient(): PublicRegistrySource[] {
+    return RegistryService.getSources().map(toPublic);
+  }
+
+  // The credential for the registry an entry came from, so installing a plugin out of a
+  // private registry can authenticate against the repo it points at.
+  static getSourceToken(id: string): string | null {
+    return RegistryService.getSources().find((s) => s.id === id)?.token ?? null;
+  }
+
+  static setSourceToken(id: string, token: string | null) {
+    if (id === OFFICIAL_SOURCE_ID) {
+      throw new Error('The Spooder registry is public and takes no token.');
+    }
+    const stored = RegistryService.readStoredSources();
+    const existing = stored.find((s) => s.id === id);
+    if (!existing) {
+      throw new Error('That registry is not installed.');
+    }
+    existing.token = token?.trim() || null;
+    RegistryService.writeStoredSources(stored);
+    // The cached index may have come from before the token existed, or from a token that
+    // no longer works - either way the next read should go back to the source.
+    fs.removeSync(RegistryService.cachePathFor(id));
+  }
+
+  static addSource(input: string, name?: string, token?: string | null): PublicRegistrySource {
     const { id, url, name: derivedName } = normalizeRegistryUrl(input);
     if (id === OFFICIAL_SOURCE_ID) {
       throw new Error('The Spooder registry is already installed.');
@@ -194,9 +255,10 @@ export default class RegistryService {
       url,
       enabled: true,
       official: false,
+      token: token?.trim() || null,
     };
     RegistryService.writeStoredSources([...stored, source]);
-    return source;
+    return toPublic(source);
   }
 
   static removeSource(id: string) {
@@ -262,13 +324,31 @@ export default class RegistryService {
       }
     }
 
+    // raw.githubusercontent.com is CDN-cached for five minutes, so a refresh straight after a
+    // registry merge would get the previous index. The cache key includes the query string,
+    // so a throwaway one on an explicit refresh skips the stale copy. Only for that host: a
+    // self-hosted index may not expect extra parameters, and the scheduled read can wait.
+    let url = source.url;
+    try {
+      const parsed = new URL(url);
+      if (force && parsed.hostname === 'raw.githubusercontent.com') {
+        parsed.searchParams.set('t', String(Date.now()));
+        url = parsed.href;
+      }
+    } catch (e) {
+      // An unparsable URL fails in the request below, with a better message.
+    }
+
     try {
       const response = await Axios({
-        url: source.url,
+        url,
         method: 'GET',
         // 304 is success here, not an error - it means the cache is still good.
         validateStatus: (status) => status === 200 || status === 304,
-        headers: cache?.etag ? { 'If-None-Match': cache.etag } : {},
+        headers: {
+          ...(cache?.etag ? { 'If-None-Match': cache.etag } : {}),
+          ...authHeadersFor(source),
+        },
       });
 
       if (response.status === 304 && cache) {
@@ -290,7 +370,15 @@ export default class RegistryService {
       });
       return { entries: index.entries, fetchedAt, error: null };
     } catch (e: any) {
-      const message = e.message ?? String(e);
+      // A private repo answers 404 rather than 403 to a caller it won't talk to, so say what
+      // that most likely means instead of just "Request failed with status code 404".
+      const status = e.response?.status;
+      const message =
+        (status === 404 || status === 401) && !source.token
+          ? 'Not found. If this registry is in a private repository, add a token.'
+          : status === 404 || status === 401
+            ? 'Not found or not allowed. Check that the token can read this repository.'
+            : (e.message ?? String(e));
       spooderLog(`Could not reach registry '${source.name}':`, message);
       // A registry that cannot be reached should mean a stale list with a note, not an empty
       // tab - and never one bad source taking the others down with it.
@@ -346,7 +434,7 @@ export default class RegistryService {
       const statuses: SourceStatus[] = sources.map((source) => {
         const result = fetched.find((f) => f.source.id === source.id);
         return {
-          ...source,
+          ...toPublic(source),
           fetchedAt: result?.fetchedAt ?? null,
           entryCount: result?.entries.length ?? 0,
           error: result?.error ?? null,
