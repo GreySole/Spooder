@@ -157,6 +157,16 @@ export default class PluginService {
     return PluginService.instance.activePlugins;
   }
 
+  /** What enabled plugins declare they need from one service, one entry per plugin and scope. */
+  static getDeclaredPermissions(provider: string) {
+    return Object.entries(PluginService.getActivePlugins() as PluginMap).flatMap(
+      ([pluginName, plugin]) =>
+        plugin.status === 'disabled'
+          ? []
+          : (plugin.permissions?.[provider] ?? []).map((p) => ({ ...p, pluginName })),
+    );
+  }
+
   static setEnablePlugin(pluginName: string, isEnabled: boolean) {
     if (PluginService.instance.settings[pluginName]) {
       PluginService.instance.settings[pluginName].enabled = isEnabled;

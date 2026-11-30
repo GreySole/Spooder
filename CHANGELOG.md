@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file. This changelog is maintained per release and follows the [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
+## [Unreleased]
+### Added
+- Plugins can declare the permissions they need from a service (`permissions` in `package.json`). The Twitch tab and Plugins tab warn when something needed has not been granted.
+
+### Changed
+- Twitch authorization now asks only for what is needed: a small base set for the module, what enabled EventSub triggers require, and what installed plugins declare. Re-authorize to narrow an existing token. Custom scripts that call Twitch APIs outside these will need their permission declared by a plugin.
+
+### Fixed
+- A Twitch request refused for a missing permission is no longer retried forever.
+- The Twitch Shoutout node now calls the correct endpoint.
+
 ## [0.6.13] - 2026-11-30
 ### Added
 - Plugin and module store, opened from the Plugins and Modules tabs: browse and search the catalog, see details, install, update and remove. The catalog comes from [Spooder-Registry](https://github.com/GreySole/Spooder-Registry), and a Refresh button re-reads it immediately.

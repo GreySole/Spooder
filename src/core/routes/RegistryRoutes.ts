@@ -200,6 +200,11 @@ export default function RegistryRoutes() {
       // The folder name a plugin installs under (the id without its owner), which is what the
       // plugin APIs take. Equal to the id for a module.
       localName: localName(entry),
+      // What an installed plugin declares it needs from connected services.
+      permissions:
+        entry.kind === 'plugin' && isInstalled(entry)
+          ? PluginService.getActivePlugins()[localName(entry)]?.permissions
+          : undefined,
       // 'owner/repo' of a different plugin already using this name, or null.
       conflict: nameConflict(entry),
       // Only meaningful for modules, and only useful because a module can have its backend

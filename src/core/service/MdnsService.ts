@@ -144,12 +144,7 @@ export default class MdnsService {
       const wantsAAAA = asked.some((q) => q.type === 'AAAA');
 
       if (wantsA) {
-        const chosen = MdnsService.addressesFor(rinfo.address);
-        MdnsService.sendFrom(chosen, hostname, TTL_SECONDS);
-        webLog(
-          `mDNS: ${rinfo.address} asked for ${hostname}, answered ` +
-            chosen.map((a) => a.address).join(', '),
-        );
+        MdnsService.sendFrom(MdnsService.addressesFor(rinfo.address), hostname, TTL_SECONDS);
       } else if (wantsAAAA) {
         // Says "no IPv6 here" so a client that asked for both does not sit waiting on a
         // reply that will never come. Sent from the address on the asker's network.

@@ -51,3 +51,17 @@ configuration. Spooder skips them on install and update so a user's settings sur
 leaving them out of the repo keeps things unambiguous.
 
 This package ships as raw TypeScript (no compiled `.js`/`.d.ts` output) - Spooder builds plugins with `@vercel/ncc`, which compiles this source as part of bundling your plugin, so no separate build step is needed here.
+
+## Declaring permissions
+
+If your plugin needs a permission from a connected service, declare it in `package.json`, and make sure your release's `build/manifest.json` keeps the field:
+
+```json
+"permissions": {
+  "twitch": [
+    { "scope": "channel:manage:clips", "account": "broadcaster", "reason": "Play your own clips" }
+  ]
+}
+```
+
+`account` is `broadcaster` (the default) or `bot`. Twitch scopes the module does not know are ignored.

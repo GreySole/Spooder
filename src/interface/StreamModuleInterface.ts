@@ -28,6 +28,10 @@ export interface StreamModuleInterface {
   getUserInfo: (user?: string) => Promise<KeyedObject>;
   verifyShareTarget: (target: string) => Promise<KeyedObject>;
   getPluginFunctions: () => KeyedObject;
+  // Optional: permissions the module's saved authorization lacks, for the WebUI to warn about.
+  getMissingPermissions?: () => Promise<
+    { account: string; scope: string; neededBy: string; reason: string }[]
+  >;
   joinChannel: (channelname: string, joinmsg: string | undefined) => Promise<void>;
   leaveChannel: (channelname: string, leavemsg: string | undefined) => Promise<void>;
   refreshShareUserInfo(id: string): Promise<KeyedObject>;

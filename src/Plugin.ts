@@ -29,6 +29,7 @@ import { pluginLog } from './core/Logging';
 import PluginStoreService from './core/service/PluginStoreService';
 import ShareService from './core/service/ShareService';
 import { webJoin } from './core/util/PathUtil';
+import { parsePluginPermissions, PluginPermissions } from './core/util/PermissionUtil';
 
 export default class Plugin {
   name: string = '';
@@ -46,6 +47,8 @@ export default class Plugin {
   // localhost address (an embed that authorises by domain, say), so it needs the overlay
   // served through public hosting. Spooder only reports it; the plugin decides what to do.
   requiresPublicHosting: boolean = false;
+  // Optional `permissions` in package.json: see PermissionUtil.
+  permissions: PluginPermissions = {};
   hasUtility: boolean = false;
   hasPublic: boolean = false;
   pluginMode: PluginMode = PluginMode.none;
@@ -107,6 +110,10 @@ export default class Plugin {
       if (!pluginMeta) {
         throw new Error('Plugin package.json or build/manifest.json not found');
       }
+
+      // Read before anything can fail to load, so a broken plugin still declares what it needs.
+      this.permissions = parsePluginPermissions(pluginMeta.permissions);
+      this.dirname = pluginDirName;
 
       if (!PluginService.isPluginEnabled(pluginDirName)) {
         this.name = pluginMeta.name;

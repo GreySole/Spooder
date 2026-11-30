@@ -3,6 +3,7 @@ import fs from 'fs-extra';
 import path from 'path';
 import { KeyedObject, userDir } from '../../../Types';
 import { webLog } from '../../Logging';
+import ModuleService from '../../service/ModuleService';
 import ConfigService from '../../service/ConfigService';
 import OSCService from '../../service/OSCService';
 import PluginRepoService from '../../service/PluginRepoService';
@@ -92,6 +93,7 @@ export function registerGetRoutes(router: express.Router, publicRouter: express.
         requiresPublicHosting: thisPlugin.requiresPublicHosting,
         publicAccess: ShareService.isPluginPublic(a),
         publicHostingAvailable: !!WebService.getPublicHTTPUrl(),
+        permissions: thisPlugin.permissions,
         pluginMode: thisPlugin.pluginMode,
         devMode: thisPlugin.devMode,
         repo: PluginRepoService.getRepoForClient(a),
@@ -99,6 +101,21 @@ export function registerGetRoutes(router: express.Router, publicRouter: express.
     }
 
     res.send(JSON.stringify(pluginPacks));
+  });
+
+  // What each streaming service's authorization is still missing, across all modules.
+  router.get('/get_missing_permissions', async (req: Request, res: Response) => {
+    const modules = ModuleService.getStreamModules();
+    const missing = [] as KeyedObject[];
+    for (const provider in modules) {
+      try {
+        const found = (await modules[provider].getMissingPermissions?.()) ?? [];
+        missing.push(...found.map((m) => ({ ...m, provider })));
+      } catch (e) {
+        // One service being unreachable should not hide what the others report.
+      }
+    }
+    res.send({ missing });
   });
 
   router.get('/get_plugin_repos', async (req: Request, res: Response) => {
