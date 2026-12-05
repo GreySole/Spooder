@@ -1,6 +1,6 @@
 {
   "name": "spooder",
-  "version": "0.6.14",
+  "version": "0.6.15",
   "description": "A LAN hosted Twitch companion that emits OSC from chat commands and Twitch events",
   "main": "spooder.ts",
   "workspaces": [
@@ -13,7 +13,7 @@
     "init": "tsx --enable-source-maps src/spooder.ts -i",
     "safe": "tsx --enable-source-maps src/spooder.ts -s",
     "prebuild": "node buildScripts/check-modules.js",
-    "build": "tsc -p tsconfig.build.json && node buildScripts/copy-integration-assets.js"
+    "build": "npm run build -w @spooder/plugin-sdk && tsc -p tsconfig.build.json && node buildScripts/copy-integration-assets.js"
   },
   "author": "Grey Sole",
   "license": "GPL-3.0",

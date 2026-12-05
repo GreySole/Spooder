@@ -1,0 +1,18 @@
+{
+  // Compiles the SDK to plain JavaScript in dist/. Built plugins leave the SDK out of their
+  // bundle and load Spooder's copy at runtime with an ordinary require(), which cannot load
+  // TypeScript - so what `main` points at has to be compiled output, never src/.
+  "compilerOptions": {
+    "target": "ES2021",
+    "module": "CommonJS",
+    "moduleResolution": "node10",
+    "declaration": true,
+    "sourceMap": true,
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "rootDir": "./src",
+    "outDir": "./dist"
+  },
+  "include": ["src/**/*.ts"]
+}

@@ -12,6 +12,7 @@ All notable changes to this project are documented in this file. This changelog 
 ### Fixed
 - A Twitch request refused for a missing permission is no longer retried forever.
 - The Twitch Shoutout node now calls the correct endpoint.
+- Built plugins that load `@spooder/plugin-sdk` at runtime no longer fail with `Cannot find module ... plugin-sdk/src/PluginBase`. The SDK is now compiled to JavaScript (`plugin-sdk/dist`) as part of `npm run build`, and published that way as 0.6.1.
 
 ## [0.6.13] - 2026-11-30
 ### Added
