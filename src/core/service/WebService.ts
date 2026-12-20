@@ -14,11 +14,13 @@ import { logToFile, spooderLog, webLog } from '../Logging';
 import { BackupRestoreRoutes } from '../routes/BackupRestoreRoutes';
 import { ChangelogRoutes } from '../routes/ChangelogRoutes';
 import { ConfigRoutes } from '../routes/ConfigRoutes';
+import { DevRoutes } from '../routes/DevRoutes';
 import { EventRoutes } from '../routes/EventRoutes';
 import { ModerationRoutes, validateModAccess, validateUser } from '../routes/ModerationRoutes';
 import ModuleRoutes from '../routes/ModuleRoutes';
 import { OverlayContainerRoutes } from '../routes/OverlayContainerRoutes';
 import { PluginRoutes } from '../routes/PluginRoutes';
+import PluginIconService from './PluginIconService';
 import { PublicRoutes } from '../routes/PublicRoutes';
 import RegistryRoutes from '../routes/RegistryRoutes';
 import { ServerRoutes } from '../routes/ServerRoutes';
@@ -272,7 +274,7 @@ export class WebService {
       router.use('/utility', express.static(userDir + '/web/utility'));
       router.use('/plugin', express.static(userDir + '/web/public'));
       router.use('/assets', express.static(userDir + '/web/assets'));
-      router.use('/icons', express.static(userDir + '/web/icons'));
+      router.use('/icons', PluginIconService.serveOverrides, express.static(userDir + '/web/icons'));
       // Browser bundles shared by plugin pages (public-bundle.js). Mounted on /shared
       // ahead of the overlay folder below - express static falls through on a miss, so
       // the overlay's own osc-bundle.js still resolves off the same prefix.
@@ -355,7 +357,7 @@ export class WebService {
       );
       publicRouter.use('/plugin', express.static(userDir + '/web/public'));
       publicRouter.use('/assets', express.static(userDir + '/web/assets'));
-      publicRouter.use('/icons', express.static(userDir + '/web/icons'));
+      publicRouter.use('/icons', PluginIconService.serveOverrides, express.static(userDir + '/web/icons'));
       // Same shared bundles on the public/tunnel side - plugin public pages are
       // reachable from here too, so they need public-bundle.js served alongside.
       publicRouter.use('/shared', express.static(frontendDir + '/shared'));
@@ -422,6 +424,10 @@ export class WebService {
       const changelogRoutes = ChangelogRoutes();
       router.use('/changelog', changelogRoutes.local);
       publicRouter.use('/changelog', changelogRoutes.public);
+
+      // Releases and repo creation push to the owner's GitHub, so local only - no public mount.
+      const devRoutes = DevRoutes();
+      router.use('/dev', devRoutes.local);
 
       const shareRoutes = ShareRoutes();
       router.use('/shares', shareRoutes.local);

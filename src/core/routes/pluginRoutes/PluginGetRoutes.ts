@@ -1,3 +1,4 @@
+import PluginIconService from '../../service/PluginIconService';
 import express, { Request, Response } from 'express';
 import fs from 'fs-extra';
 import path from 'path';
@@ -96,6 +97,7 @@ export function registerGetRoutes(router: express.Router, publicRouter: express.
         permissions: thisPlugin.permissions,
         pluginMode: thisPlugin.pluginMode,
         devMode: thisPlugin.devMode,
+        hasCustomIcon: PluginIconService.hasOverride(a),
         repo: PluginRepoService.getRepoForClient(a),
       };
     }

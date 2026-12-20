@@ -4,6 +4,8 @@ import fs from 'fs-extra';
 import path from 'path';
 import { KeyedObject, userDir } from '../../../Types';
 import { webLog } from '../../Logging';
+import PluginIconService from '../../service/PluginIconService';
+import { PLUGIN_ICON_SIZE } from '../../util/ImageUtil';
 
 export function registerAssetRoutes(router: express.Router) {
   router.post('/delete_plugin_asset', async (req: Request, res: Response) => {
@@ -125,41 +127,60 @@ export function registerAssetRoutes(router: express.Router) {
     }
   });
 
+  // Takes any image and makes it the plugin's icon: a square PNG, scaled and centre-cropped.
+  // For a plugin in dev mode that replaces its real icon; for any other plugin it is saved as
+  // an override that updates leave alone (see PluginIconService).
   router.post('/upload_plugin_icon', async (req: Request, res: Response) => {
+    const upload = req.file as Express.Multer.File | undefined;
+    if (!upload) {
+      res.status(400).send({ status: 'error', message: 'No file uploaded' });
+      return;
+    }
+
     try {
-      if (!req.file) {
-        webLog('NO FILES FOUND');
-        res.send({
-          status: false,
-          message: 'No file uploaded',
-        });
-      } else {
-        const pluginAsset = req.file as Express.Multer.File;
-        const pluginName = req.body.pluginName;
+      // Optional crop from the Web UI's crop tool: fractions of the image, 0 to 1.
+      const fraction = (value: unknown) => {
+        const n = Number(value);
+        return value !== undefined && value !== '' && Number.isFinite(n) && n >= 0 && n <= 1 ? n : null;
+      };
+      const [left, top, width, height] = ['cropLeft', 'cropTop', 'cropWidth', 'cropHeight'].map((k) =>
+        fraction(req.body[k]),
+      );
+      const crop =
+        left !== null && top !== null && width !== null && height !== null && width > 0 && height > 0
+          ? { left, top, width, height }
+          : undefined;
 
-        const iconDir = path.join(userDir, 'web', 'icons');
-        const iconFile = path.join(iconDir, pluginName + '.png');
+      const mode = await PluginIconService.save(String(req.body.pluginName ?? ''), upload.path, crop);
+      res.send({
+        status: 'ok',
+        mode,
+        message:
+          mode === 'replaced'
+            ? `Icon replaced (${PLUGIN_ICON_SIZE}x${PLUGIN_ICON_SIZE})`
+            : `Custom icon saved (${PLUGIN_ICON_SIZE}x${PLUGIN_ICON_SIZE}). Updates won't change it.`,
+      });
+    } catch (e: any) {
+      webLog('Plugin icon upload failed:', e?.message ?? e);
+      res.status(400).send({
+        status: 'error',
+        message: /unsupported image format|Input file|Input buffer/i.test(e?.message ?? '')
+          ? "That file isn't an image Spooder can read."
+          : (e?.message ?? 'Could not save the icon'),
+      });
+    } finally {
+      // Multer's temp copy: converted from, never moved.
+      await fs.remove(upload.path).catch(() => undefined);
+    }
+  });
 
-        if (!fs.existsSync(iconDir)) {
-          fs.mkdirSync(iconDir);
-        }
-
-        await fs.move(pluginAsset.path, iconFile, {
-          overwrite: true,
-        });
-
-        chmodr(iconFile, 0o777, (err) => {
-          if (err) throw err;
-        });
-        webLog('COMPLETE!');
-
-        res.send({
-          status: 'ok',
-          message: 'File Upload Success',
-        });
-      }
-    } catch (e) {
-      console.error(e);
+  // Drops the user's own icon so the plugin shows its packaged one again.
+  router.post('/reset_plugin_icon', async (req: Request, res: Response) => {
+    try {
+      await PluginIconService.clearOverride(String(req.body.pluginName ?? ''));
+      res.send({ status: 'ok' });
+    } catch (e: any) {
+      res.status(400).send({ status: 'error', message: e?.message ?? 'Could not reset the icon' });
     }
   });
 }

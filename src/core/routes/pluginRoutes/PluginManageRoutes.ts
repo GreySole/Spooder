@@ -6,6 +6,7 @@ import { userDir } from '../../../Types';
 import { webLog } from '../../Logging';
 import OSCService from '../../service/OSCService';
 import PluginRepoService, { PluginRepoMode } from '../../service/PluginRepoService';
+import PluginIconService from '../../service/PluginIconService';
 import PluginService from '../../service/PluginService';
 import PluginStoreService from '../../service/PluginStoreService';
 import RegistryService from '../../service/RegistryService';
@@ -492,6 +493,8 @@ export function registerManageRoutes(router: express.Router) {
     if (fs.existsSync(iconFile)) {
       fs.rmSync(iconFile);
     }
+    // The user's own icon goes with the plugin it was for.
+    await PluginIconService.clearOverride(pluginName).catch(() => undefined);
     res.send({ status: 'ok' });
   });
 

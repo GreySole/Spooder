@@ -1,6 +1,6 @@
 {
   "name": "spooder",
-  "version": "0.6.15",
+  "version": "0.6.16",
   "description": "A LAN hosted Twitch companion that emits OSC from chat commands and Twitch events",
   "main": "spooder.ts",
   "workspaces": [
@@ -31,6 +31,7 @@
     "multicast-dns": "^7.2.5",
     "node-schedule": "^2.1.1",
     "semver": "^7.8.5",
+    "sharp": "^0.35.6",
     "spooder": "file:",
     "systeminformation": "^5.23.5",
     "ts-node": "^10.9.2",
